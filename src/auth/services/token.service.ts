@@ -586,6 +586,26 @@ export class TokenService {
     ) {
       return null;
     }
+    if (pair.accessExpiresAt.getTime() <= Date.now()) {
+      // Grace may outlive the access lifetime; re-mint the access token and
+      // keep the same refresh token so the rotation chain is unchanged.
+      const user = await this.prisma.user.findUnique({
+        where: { id: userId },
+        include: {
+          roles: { include: { role: true } },
+          gates: { include: { gate: true } },
+        },
+      });
+      if (!user) {
+        return null;
+      }
+      const access = await this.generateAccessToken(user as any);
+      return {
+        ...pair,
+        accessToken: access.token,
+        accessExpiresAt: access.expiresAt,
+      };
+    }
     return pair;
   }
 

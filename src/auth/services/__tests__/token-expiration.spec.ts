@@ -444,6 +444,35 @@ describe('TokenService - JWT expiration (isolated, mocked Prisma)', () => {
       expect(DEFAULT_REFRESH_REUSE_GRACE_SECONDS).toBe(300);
     });
 
+    it('reuse INSIDE the grace window with an EXPIRED stored access token → re-mints access, same refresh', async () => {
+      const { token } = await service.generateRefreshToken(buildUser() as any);
+      const pair = await issuedPair();
+      pair.accessExpiresAt = new Date(Date.now() - 1000);
+      prismaMock.session.findUnique
+        .mockResolvedValueOnce({
+          revoked: true,
+          revokedAt: new Date(Date.now() - 5 * 1000),
+          userId: 42,
+          tokenType: 'refresh',
+          replacementCiphertext: service.encryptReplacement(pair),
+        })
+        .mockResolvedValueOnce({
+          revoked: false,
+          expiresAt: new Date(Date.now() + 1000 * 60 * 60),
+          tokenType: 'refresh',
+        });
+      prismaMock.user.findUnique.mockResolvedValueOnce(userRow());
+
+      const replayed = await service.rotateRefreshToken(token);
+
+      expect(replayed.refreshToken).toBe(pair.refreshToken);
+      expect(replayed.accessToken).not.toBe(pair.accessToken);
+      expect(decode(replayed.accessToken).type).toBe('access');
+      expect(replayed.accessExpiresAt.getTime()).toBeGreaterThan(Date.now());
+      expect(createdSessions.map((s) => s.tokenType)).toEqual(['access']);
+      expect(prismaMock.session.updateMany).not.toHaveBeenCalled();
+    });
+
     it('reuse INSIDE the grace window with the child already revoked → 401, no family revoke', async () => {
       const { token } = await service.generateRefreshToken(buildUser() as any);
       const pair = await issuedPair();

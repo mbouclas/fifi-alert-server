@@ -8,9 +8,14 @@
  *   API_URL=http://localhost:3199 bun run scripts/smoke-refresh-grace.ts
  *
  * /auth/refresh-token is throttled to 10 requests per minute per IP.
+ *
+ * The exact inside/outside grace boundary is covered deterministically by
+ * src/auth/services/__tests__/token-expiration.spec.ts; this only proves a
+ * live server replays past the old 60 s default.
  */
 import 'dotenv/config';
 import { PrismaClient } from '../src/generated/prisma';
+import { hashToken } from '../src/auth/services/token.service';
 import { PrismaPg } from '@prisma/adapter-pg';
 import pg from 'pg';
 
@@ -59,25 +64,45 @@ async function main() {
 
   const first = await post('/auth/refresh-token', { refreshToken: old });
   check('first rotation 200', first.status === 200, first.text);
+  const firstPair = JSON.parse(first.text) as { refreshToken: string };
+  check(
+    'first rotation issues a new refresh token',
+    firstPair.refreshToken !== old,
+  );
+  const oldRow = await prisma.session.findUnique({
+    where: { token: hashToken(old) },
+    select: { revoked: true },
+  });
+  check('old refresh row is revoked', oldRow?.revoked === true, oldRow);
 
   console.log(`  ...waiting ${WAIT_SECONDS}s`);
   await new Promise((r) => setTimeout(r, WAIT_SECONDS * 1000));
 
   const replay = await post('/auth/refresh-token', { refreshToken: old });
   check('late replay 200', replay.status === 200, replay.text);
-  check('late replay returns the same pair', replay.text === first.text);
+  // Access token may be re-minted on replay if it expired; the refresh token
+  // is the contract.
+  const replayPair = JSON.parse(replay.text) as { refreshToken: string };
+  check(
+    'late replay returns the same refresh token',
+    replayPair.refreshToken === firstPair.refreshToken,
+  );
 
   const user = await prisma.user.findUnique({ where: { email: EMAIL } });
   const live = await prisma.session.count({
     where: { userId: user!.id, tokenType: 'refresh', revoked: false },
   });
   check('exactly one live refresh row (no revoke-all)', live === 1, live);
-
-  await prisma.user.delete({ where: { email: EMAIL } });
-  await prisma.$disconnect();
-  await pool.end();
-  console.log(failed ? `\n${failed} check(s) failed` : '\nAll checks passed');
-  process.exit(failed ? 1 : 0);
 }
 
-main().catch((e) => { console.error(e); process.exit(1); });
+try {
+  await main();
+} catch (e) {
+  console.error(e);
+  failed++;
+} finally {
+  await prisma.user.delete({ where: { email: EMAIL } }).catch(() => undefined);
+  await pool.end();
+}
+console.log(failed ? `\n${failed} check(s) failed` : '\nAll checks passed');
+process.exit(failed ? 1 : 0);
