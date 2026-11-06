@@ -46,7 +46,9 @@ function check(label: string, ok: boolean, extra?: unknown) {
 }
 
 async function main() {
-  console.log(`Refresh grace smoke test against ${API} (wait ${WAIT_SECONDS}s)\n`);
+  console.log(
+    `Refresh grace smoke test against ${API} (wait ${WAIT_SECONDS}s)\n`,
+  );
   const signup = await post('/auth/signup', {
     email: EMAIL,
     password: PASSWORD,
@@ -67,7 +69,10 @@ async function main() {
   const firstPair = JSON.parse(first.text) as { refreshToken: string };
   check(
     'first rotation issues a new refresh token',
-    firstPair.refreshToken !== old,
+    typeof firstPair.refreshToken === 'string' &&
+      firstPair.refreshToken.length > 0 &&
+      firstPair.refreshToken !== old,
+    firstPair,
   );
   const oldRow = await prisma.session.findUnique({
     where: { token: hashToken(old) },
@@ -85,7 +90,10 @@ async function main() {
   const replayPair = JSON.parse(replay.text) as { refreshToken: string };
   check(
     'late replay returns the same refresh token',
-    replayPair.refreshToken === firstPair.refreshToken,
+    typeof replayPair.refreshToken === 'string' &&
+      replayPair.refreshToken.length > 0 &&
+      replayPair.refreshToken === firstPair.refreshToken,
+    replayPair,
   );
 
   const user = await prisma.user.findUnique({ where: { email: EMAIL } });
@@ -101,7 +109,13 @@ try {
   console.error(e);
   failed++;
 } finally {
-  await prisma.user.delete({ where: { email: EMAIL } }).catch(() => undefined);
+  // Tolerate only "already gone" (P2025); any other cleanup failure leaves a
+  // verified account with a known password behind, so fail the run.
+  await prisma.user.delete({ where: { email: EMAIL } }).catch((e: unknown) => {
+    if ((e as { code?: string }).code === 'P2025') return;
+    console.error('cleanup failed:', e);
+    failed++;
+  });
   await pool.end();
 }
 console.log(failed ? `\n${failed} check(s) failed` : '\nAll checks passed');

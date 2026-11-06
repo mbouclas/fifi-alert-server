@@ -1,4 +1,4 @@
-/* eslint-disable @typescript-eslint/no-unsafe-argument, @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-return */
+/* eslint-disable @typescript-eslint/no-unsafe-argument, @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-return, @typescript-eslint/no-unsafe-assignment */
 import { Test, TestingModule } from '@nestjs/testing';
 import { JwtModule, JwtService } from '@nestjs/jwt';
 import {
@@ -460,7 +460,9 @@ describe('TokenService - JWT expiration (isolated, mocked Prisma)', () => {
           revoked: false,
           expiresAt: new Date(Date.now() + 1000 * 60 * 60),
           tokenType: 'refresh',
-        });
+        })
+        // child re-check after the mint: still live
+        .mockResolvedValueOnce({ revoked: false });
       prismaMock.user.findUnique.mockResolvedValueOnce(userRow());
 
       const replayed = await service.rotateRefreshToken(token);
@@ -471,6 +473,76 @@ describe('TokenService - JWT expiration (isolated, mocked Prisma)', () => {
       expect(replayed.accessExpiresAt.getTime()).toBeGreaterThan(Date.now());
       expect(createdSessions.map((s) => s.tokenType)).toEqual(['access']);
       expect(prismaMock.session.updateMany).not.toHaveBeenCalled();
+      // The re-minted pair is persisted so the next replay reuses it.
+      expect(prismaMock.session.update).toHaveBeenCalledTimes(1);
+      const stored = service.decryptReplacement(
+        prismaMock.session.update.mock.calls[0][0].data.replacementCiphertext,
+      );
+      expect(stored?.accessToken).toBe(replayed.accessToken);
+      expect(stored?.refreshToken).toBe(pair.refreshToken);
+    });
+
+    it('re-mint on replay loses to a revoke-all sweep that lands after the child check → 401, minted access revoked', async () => {
+      const { token } = await service.generateRefreshToken(buildUser() as any);
+      const pair = await issuedPair();
+      pair.accessExpiresAt = new Date(Date.now() - 1000);
+      prismaMock.session.findUnique
+        .mockResolvedValueOnce({
+          revoked: true,
+          revokedAt: new Date(Date.now() - 5 * 1000),
+          userId: 42,
+          tokenType: 'refresh',
+          replacementCiphertext: service.encryptReplacement(pair),
+        })
+        .mockResolvedValueOnce({
+          revoked: false,
+          expiresAt: new Date(Date.now() + 1000 * 60 * 60),
+          tokenType: 'refresh',
+        })
+        // sweep hit the child between the check and the mint
+        .mockResolvedValueOnce({ revoked: true });
+      prismaMock.user.findUnique.mockResolvedValueOnce(userRow());
+
+      const err = await service.rotateRefreshToken(token).catch((e) => e);
+
+      expect(err).toBeInstanceOf(UnauthorizedException);
+      expect(err).not.toBeInstanceOf(RefreshTokenReuseError);
+      expect(createdSessions.map((s) => s.tokenType)).toEqual(['access']);
+      expect(prismaMock.session.updateMany).toHaveBeenCalledWith({
+        where: { token: createdSessions[0].token },
+        data: expect.objectContaining({ revoked: true }),
+      });
+      expect(prismaMock.session.update).not.toHaveBeenCalled();
+    });
+
+    it('rotation loses to a revoke-all sweep that lands before the claim → 401, minted pair revoked', async () => {
+      const { token } = await service.generateRefreshToken(buildUser() as any);
+      createdSessions = [];
+      prismaMock.session.findUnique.mockResolvedValueOnce({
+        revoked: false,
+        revokedAt: null,
+        userId: 42,
+        tokenType: 'refresh',
+        replacementCiphertext: null,
+      });
+      // sweep revoked the parent after our read; nothing to replay.
+      prismaMock.session.findUnique.mockResolvedValue({
+        replacementCiphertext: null,
+      });
+      prismaMock.user.findUnique.mockResolvedValueOnce(userRow());
+      prismaMock.session.updateMany.mockResolvedValueOnce({ count: 0 });
+
+      const err = await service.rotateRefreshToken(token).catch((e) => e);
+
+      expect(err).toBeInstanceOf(UnauthorizedException);
+      expect(createdSessions.map((s) => s.tokenType)).toEqual([
+        'access',
+        'refresh',
+      ]);
+      expect(prismaMock.session.updateMany).toHaveBeenCalledWith({
+        where: { token: { in: createdSessions.map((s) => s.token) } },
+        data: expect.objectContaining({ revoked: true }),
+      });
     });
 
     it('reuse INSIDE the grace window with the child already revoked → 401, no family revoke', async () => {
@@ -643,13 +715,21 @@ describe('TokenService - JWT expiration (isolated, mocked Prisma)', () => {
           expiresAt: new Date(Date.now() + 1000 * 60 * 60),
           tokenType: 'refresh',
         });
+      prismaMock.user.findUnique.mockResolvedValueOnce(userRow());
       prismaMock.session.updateMany.mockResolvedValueOnce({ count: 0 });
 
       const replayed = await service.rotateRefreshToken(token);
 
       expect(replayed).toEqual(pair);
-      expect(prismaMock.user.findUnique).not.toHaveBeenCalled();
-      expect(createdSessions).toEqual([]);
+      // The loser minted before losing the claim; its rows are revoked.
+      expect(createdSessions.map((s) => s.tokenType)).toEqual([
+        'access',
+        'refresh',
+      ]);
+      expect(prismaMock.session.updateMany).toHaveBeenCalledWith({
+        where: { token: { in: createdSessions.map((s) => s.token) } },
+        data: expect.objectContaining({ revoked: true }),
+      });
     });
 
     it('replacement blob round-trips, and a tampered or foreign blob decrypts to null', async () => {
@@ -705,13 +785,18 @@ describe('TokenService - JWT expiration (isolated, mocked Prisma)', () => {
       prismaMock.session.findUnique.mockResolvedValue({
         replacementCiphertext: null,
       });
+      prismaMock.user.findUnique.mockResolvedValueOnce(userRow());
       prismaMock.session.updateMany.mockResolvedValueOnce({ count: 0 });
 
       const err = await service.rotateRefreshToken(token).catch((e) => e);
 
       expect(err).toBeInstanceOf(UnauthorizedException);
       expect(err).not.toBeInstanceOf(RefreshTokenReuseError);
-      expect(prismaMock.user.findUnique).not.toHaveBeenCalled();
+      expect(prismaMock.session.updateMany).not.toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({ userId: 42 }),
+        }),
+      );
     });
   });
 

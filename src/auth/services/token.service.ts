@@ -432,6 +432,8 @@ export class TokenService {
           session.userId,
           session.replacementCiphertext,
           Date.now() - revokedAtMs < REPLACEMENT_SETTLE_MS,
+          ipAddress,
+          userAgent,
         );
         if (replay) {
           this.logger.log(
@@ -448,31 +450,6 @@ export class TokenService {
       );
       await this.revokeAllUserTokens(session.userId);
       throw new RefreshTokenReuseError(session.userId);
-    }
-
-    // Atomically claim the token. If another request rotated it between our
-    // read and this write, count is 0 and we treat it like an in-grace reuse.
-    const claimed = await this.prisma.session.updateMany({
-      where: { token: tokenHash, revoked: false },
-      data: { revoked: true, revokedAt: new Date() },
-    });
-    if (claimed.count === 0) {
-      // Lost the race. The winner stores the replacement pair right after
-      // minting it; wait briefly for it and replay, so both racers get the
-      // same answer.
-      const replay = await this.awaitReplacement(
-        tokenHash,
-        session.userId,
-        undefined,
-        true,
-      );
-      if (replay) {
-        this.logger.log(
-          `Replayed refresh after lost claim for user ${session.userId}`,
-        );
-        return replay;
-      }
-      throw new UnauthorizedException('Refresh token already used');
     }
 
     const user = await this.prisma.user.findUnique({
@@ -497,6 +474,43 @@ export class TokenService {
       ipAddress,
       userAgent,
     );
+
+    // Claim the parent only AFTER minting. A revoke-all sweep (logout-all,
+    // password reset, reuse detection) that lands before this claim either
+    // already caught the new rows or revokes the parent so the claim fails;
+    // a sweep after it catches the new rows too. Minting first closes the
+    // window where rows minted after a sweep would outlive it.
+    const claimed = await this.prisma.session.updateMany({
+      where: { token: tokenHash, revoked: false },
+      data: { revoked: true, revokedAt: new Date() },
+    });
+    if (claimed.count === 0) {
+      // Parent was revoked meanwhile (lost race or sweep): drop what we minted.
+      await this.prisma.session.updateMany({
+        where: {
+          token: { in: [hashToken(access.token), hashToken(refresh.token)] },
+        },
+        data: { revoked: true, revokedAt: new Date() },
+      });
+      // If it was a race, the winner stores the replacement pair right after
+      // minting it; wait briefly for it and replay, so both racers get the
+      // same answer.
+      const replay = await this.awaitReplacement(
+        tokenHash,
+        session.userId,
+        undefined,
+        true,
+        ipAddress,
+        userAgent,
+      );
+      if (replay) {
+        this.logger.log(
+          `Replayed refresh after lost claim for user ${session.userId}`,
+        );
+        return replay;
+      }
+      throw new UnauthorizedException('Refresh token already used');
+    }
 
     const rotated: IRotatedTokens = {
       userId: user.id,
@@ -538,12 +552,20 @@ export class TokenService {
     userId: number,
     initial: string | null | undefined,
     wait: boolean,
+    ipAddress?: string,
+    userAgent?: string,
   ): Promise<IRotatedTokens | null> {
     let ciphertext = initial;
     for (let attempt = 0; ; attempt++) {
       if (ciphertext) {
         // A stored pair that is not live will not become live by waiting.
-        return this.replayReplacement(ciphertext, userId);
+        return this.replayReplacement(
+          ciphertext,
+          userId,
+          tokenHash,
+          ipAddress,
+          userAgent,
+        );
       }
       if (!wait || attempt >= REPLAY_WAIT_ATTEMPTS) {
         return null;
@@ -566,6 +588,9 @@ export class TokenService {
   private async replayReplacement(
     ciphertext: string | null | undefined,
     userId: number,
+    tokenHash: string,
+    ipAddress?: string,
+    userAgent?: string,
   ): Promise<IRotatedTokens | null> {
     if (!ciphertext) {
       return null;
@@ -586,7 +611,8 @@ export class TokenService {
     ) {
       return null;
     }
-    if (pair.accessExpiresAt.getTime() <= Date.now()) {
+    // 1 s slack: the JWT exp claim is floored to whole seconds.
+    if (pair.accessExpiresAt.getTime() - 1000 <= Date.now()) {
       // Grace may outlive the access lifetime; re-mint the access token and
       // keep the same refresh token so the rotation chain is unchanged.
       const user = await this.prisma.user.findUnique({
@@ -599,12 +625,42 @@ export class TokenService {
       if (!user) {
         return null;
       }
-      const access = await this.generateAccessToken(user as any);
-      return {
+      const access = await this.generateAccessToken(
+        user as any,
+        ipAddress,
+        userAgent,
+      );
+      const reminted: IRotatedTokens = {
         ...pair,
         accessToken: access.token,
         accessExpiresAt: access.expiresAt,
       };
+      // A revoke-all sweep between the child check above and the mint would
+      // leave the new access row alive; re-check the child and undo if so.
+      const childAgain = await this.prisma.session.findUnique({
+        where: { token: hashToken(pair.refreshToken) },
+        select: { revoked: true },
+      });
+      if (!childAgain || childAgain.revoked) {
+        await this.prisma.session.updateMany({
+          where: { token: hashToken(access.token) },
+          data: { revoked: true, revokedAt: new Date() },
+        });
+        return null;
+      }
+      // Store the re-minted pair so further replays reuse it instead of
+      // minting yet another live access token. Best effort, like rotation.
+      try {
+        await this.prisma.session.update({
+          where: { token: tokenHash },
+          data: { replacementCiphertext: this.encryptReplacement(reminted) },
+        });
+      } catch (error) {
+        this.logger.error(
+          `Failed to store re-minted pair for user ${userId}: ${String(error)}`,
+        );
+      }
+      return reminted;
     }
     return pair;
   }
